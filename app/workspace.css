@@ -763,3 +763,15 @@ input:focus, .search-input:focus-within, .group-input:focus { outline-color: #5d
 .document-preview { display: block; max-width: 100%; width: auto; max-height: 480px; object-fit: contain; margin: 16px auto 0; }
 .document-error { color: #a33545; font-size: 14px; margin-block: 12px; }
 @media (max-width: 767px) { .document-area { margin-inline: 16px; } .topbar { gap: 8px; } }
+
+.auth-links{display:flex;gap:18px;justify-content:center;margin-top:14px}
+.auth-links button{background:none;border:0;color:#075be8;cursor:pointer;font:inherit;padding:0}
+.auth-links button:hover{text-decoration:underline}
+.security-banner{display:flex;align-items:center;gap:12px;margin:16px 24px 0;padding:14px 16px;border:1px solid #f0d9a8;background:#fff8e8;border-radius:10px;color:#5c4a12}
+.security-banner span{flex:1}
+.recovery-key-display{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:18px;font-weight:700;letter-spacing:.04em;text-align:center;padding:18px 12px;border:1px dashed #9db8a9;border-radius:10px;background:#f4faf6;overflow-wrap:anywhere;user-select:all}
+.recovery-confirm{display:flex;align-items:center;gap:10px;cursor:pointer}
+.security-dialog{max-height:88svh;overflow:auto}
+.security-form{margin-top:20px;padding-top:16px;border-top:1px solid #e5e9f2}
+.security-form h3{margin:0 0 4px}
+@media(max-width:767px){.security-banner{margin:12px 12px 0;flex-wrap:wrap}.recovery-key-display{font-size:15px}}

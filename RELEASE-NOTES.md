@@ -1,3 +1,28 @@
+**0.3.0 update:** Account recovery is now implemented — recovery key for
+forgotten passwords, PIN reset by emailed code, change password/PIN while
+signed in, and email verification. See README.md. Statements below about
+recovery being absent are superseded. Email sending (Resend) must be
+configured by the owner before PIN reset / verification can deliver codes.
+No deployment is authorized by this document.
+
+## 0.3.0 — account recovery
+
+- Wrapped vault keys (key_version 2): random vault key wrapped by the
+  password-derived key and by a recovery-key-derived key. Password change
+  and reset re-wrap only; vault cipher and document images untouched.
+- Recovery key shown once at sign-up with copy/download and a saved
+  confirmation. Legacy v1 accounts get a setup prompt at unlock (banner
+  until done); upgrade wraps the existing vault key in place.
+- Forgot password flow (email + recovery key + new password), forgot PIN
+  flow (email code + password + new PIN), change password/PIN in profile
+  security settings, email verification by code.
+- Additive migration 0002 (wrapped-key/recovery columns, email_verified_at,
+  reset_codes table). Reset codes are 6 digits, 15-minute expiry, hashed at
+  rest, 5-attempt limit, single use; requesting a code never reveals whether
+  an account exists.
+- Lose both password and recovery key and the records are unrecoverable —
+  there is deliberately no email-only password reset.
+
 **0.2.0 update:** Encrypted backup and additive import are now implemented; see BACKUP-RESTORE.md and VERIFICATION-REPORT.md. Statements below about the older release lacking backup import are superseded. Account password/PIN recovery is still absent. No deployment is authorized by this document.
 
 # Persvault update - September 19, 2026

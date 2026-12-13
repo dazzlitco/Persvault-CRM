@@ -3,6 +3,15 @@ import { useState, useRef, useEffect, Fragment } from 'react';
 import InstallApp from './install-app';
 import BackupManager from './backup-manager';
 import {IDLE_MS,idleExpired,pinProof} from './security';
+import {
+  randomVaultKeyBytes,
+  importVaultKey,
+  wrapVaultKey,
+  unwrapVaultKey,
+  legacyRawVaultKeyBytes,
+  generateRecoveryKey,
+  normalizeRecoveryKey,
+} from './recovery';
 import DocumentImages from './document-images';
 import {fieldPlaceholder,titlePlaceholder,sectionPlaceholder,categoryPlaceholder} from './placeholders';
 import {Tabs, TabsList, TabsTrigger, TabsContent} from '@/components/ui/tabs';
@@ -142,6 +151,7 @@ async function api(action: string, data?: unknown) {
   });
   const body = (await r.json()) as {
     error?: string;
+    ok?: boolean;
     salt: string;
     iv: string;
     cipher: string;
@@ -149,6 +159,14 @@ async function api(action: string, data?: unknown) {
     needsPin?: boolean;
     setup?: boolean;
     pinSalt?: string;
+    keyVersion?: number;
+    wrappedKeyIv?: string | null;
+    wrappedKey?: string | null;
+    emailVerified?: boolean;
+    emailConfigured?: boolean;
+    recoverySalt?: string;
+    recoveryWrappedKeyIv?: string;
+    recoveryWrappedKey?: string;
   };
   if (!r.ok) throw new Error(body.error || 'Unable to complete this request.');
   return body;
@@ -175,11 +193,20 @@ export default function Workspace() {
     [profile, setProfile] = useState(false),
     [remove, setRemove] = useState(false),
     [catDraft, setCatDraft] = useState<Category[]>([]),
-    [profileDraft, setProfileDraft] = useState({ name: '', photo: '' });
+    [profileDraft, setProfileDraft] = useState({ name: '', photo: '' }),
+    [authFlow, setAuthFlow] = useState<'main'|'forgot-password'|'forgot-pin'>('main'),
+    [accountInfo, setAccountInfo] = useState<{keyVersion:number;emailVerified:boolean;emailConfigured:boolean}|null>(null),
+    [recoveryKeyToSave, setRecoveryKeyToSave] = useState<string|null>(null),
+    [recoverySaved, setRecoverySaved] = useState(false),
+    [recoverySetup, setRecoverySetup] = useState(false),
+    [security, setSecurity] = useState(false),
+    [forgotPin, setForgotPin] = useState({identity:'',password:'',code:'',newPin:'',confirmPin:'',codeSent:false});
   const vaultKey = useRef<CryptoKey | null>(null),
+    rawVaultKey = useRef<Uint8Array | null>(null),
+    accountSalt = useRef(''),
     stagedDocuments=useRef<string[]>([]),
     epoch = useRef(0),
-    pending = useRef<{identity:string;proof:string;key:CryptoKey;salt:string;registration?:Record<string,unknown>}|null>(null),
+    pending = useRef<{identity:string;proof:string;kek:CryptoKey;salt:string;passwordSalt?:string;vaultKey?:CryptoKey;raw?:Uint8Array;recoveryKeyDisplay?:string;registration?:Record<string,unknown>}|null>(null),
     revision = useRef(0),
     saving = useRef(false);
   const active = vault?.categories.find((c) => c.id === category),
@@ -265,28 +292,43 @@ export default function Workspace() {
     const started=epoch.current;
     try {
       const identity = String(f.get('identity')).trim();
-      const salt =
-        authMode === 'register'
-          ? encode(crypto.getRandomValues(new Uint8Array(16)))
-          : (await api('salt', { identity })).salt;
+      const saltResult = authMode === 'register' ? null : await api('salt', { identity });
+      const salt = authMode === 'register'
+        ? encode(crypto.getRandomValues(new Uint8Array(16)))
+        : saltResult!.salt;
       const derived = await keys(String(f.get('password')), salt);
       if (started !== epoch.current) return;
       if (authMode === 'register') {
         const initial = emptyVault(String(f.get('name')).trim());
+        const raw = randomVaultKeyBytes();
+        const newVaultKey = await importVaultKey(raw);
+        const recoveryKeyDisplay = generateRecoveryKey();
+        const normalized = normalizeRecoveryKey(recoveryKeyDisplay)!;
+        const recoverySalt = encode(crypto.getRandomValues(new Uint8Array(16)));
+        const recoveryDerived = await keys(normalized, recoverySalt);
+        const wrapped = await wrapVaultKey(raw, derived.key);
+        const recoveryWrapped = await wrapVaultKey(raw, recoveryDerived.key);
         const registration = {
           identity,
           phone: String(f.get('phone') || ''),
           salt,
           proof: derived.proof,
-          ...(await seal(initial, derived.key)),
+          keyVersion: 2,
+          wrappedKeyIv: wrapped.iv,
+          wrappedKey: wrapped.cipher,
+          recoverySalt,
+          recoveryProof: recoveryDerived.proof,
+          recoveryWrappedKeyIv: recoveryWrapped.iv,
+          recoveryWrappedKey: recoveryWrapped.cipher,
+          ...(await seal(initial, newVaultKey)),
         };
-        pending.current={identity,proof:derived.proof,key:derived.key,salt:encode(crypto.getRandomValues(new Uint8Array(16))),registration};
+        pending.current={identity,proof:derived.proof,kek:derived.key,vaultKey:newVaultKey,raw,recoveryKeyDisplay,passwordSalt:salt,salt:encode(crypto.getRandomValues(new Uint8Array(16))),registration};
         setPinStage('setup');
       } else {
         const result = await api('login', { identity, proof: derived.proof });
         if (started !== epoch.current) return;
         if (!result.needsPin) throw new Error('Security update required. Refresh and sign in again.');
-        pending.current={identity,proof:derived.proof,key:derived.key,salt:result.pinSalt || encode(crypto.getRandomValues(new Uint8Array(16)))};
+        pending.current={identity,proof:derived.proof,kek:derived.key,passwordSalt:salt,salt:result.pinSalt || encode(crypto.getRandomValues(new Uint8Array(16)))};
         setPinStage(result.setup ? 'setup' : 'verify');
       }
       form.reset();
@@ -308,11 +350,29 @@ export default function Workspace() {
       if(started!==epoch.current)return;
       let result=await api(p.registration?'register':'login',{...p.registration,identity:p.identity,proof:p.proof,pinProof:proof,pinSalt:p.salt,enrollPin:pinStage==='setup'});
       if(started!==epoch.current)return;
-      const original=await unseal(result,p.key), loaded=upgradeVault(original);
-      if(loaded!==original){const migrated=await api('save',{...(await seal(loaded,p.key)),revision:result.revision});result={...result,revision:migrated.revision};}
+      let unlockedKey: CryptoKey;
+      let raw: Uint8Array | null = null;
+      if (p.registration && p.vaultKey) {
+        unlockedKey = p.vaultKey;
+        raw = p.raw || null;
+      } else if (result.keyVersion === 2 && result.wrappedKeyIv && result.wrappedKey) {
+        raw = await unwrapVaultKey({iv:result.wrappedKeyIv,cipher:result.wrappedKey}, p.kek);
+        unlockedKey = await importVaultKey(raw);
+      } else {
+        // Legacy v1: the password-derived key is the vault key itself.
+        unlockedKey = p.kek;
+      }
+      const original=await unseal(result,unlockedKey), loaded=upgradeVault(original);
+      if(loaded!==original){const migrated=await api('save',{...(await seal(loaded,unlockedKey)),revision:result.revision});result={...result,revision:migrated.revision};}
       if(started!==epoch.current)return;
-      vaultKey.current=p.key;revision.current=result.revision;pending.current=null;
+      vaultKey.current=unlockedKey;rawVaultKey.current=raw;accountSalt.current=p.passwordSalt||'';
+      revision.current=result.revision;
+      const recoveryKeyDisplay=p.recoveryKeyDisplay;
+      pending.current=null;
+      setAccountInfo({keyVersion:result.keyVersion||1,emailVerified:!!result.emailVerified,emailConfigured:!!result.emailConfigured});
       setVault(loaded);setCategory(loaded.categories.find(c=>!c.parentId)?.id||'');setPinStage(null);form.reset();setMessage('Vault unlocked');
+      if (recoveryKeyDisplay) { setRecoverySaved(false); setRecoveryKeyToSave(recoveryKeyDisplay); }
+      else if ((result.keyVersion||1) === 1) setRecoverySetup(true);
     } catch(e) {if(started===epoch.current)setMessage((e as Error).message);}
     finally {if(started===epoch.current)setBusy(false);}
   }
@@ -320,6 +380,15 @@ export default function Workspace() {
     epoch.current++;
     pending.current=null;
     vaultKey.current = null;
+    if (rawVaultKey.current) rawVaultKey.current.fill(0);
+    rawVaultKey.current = null;
+    accountSalt.current = '';
+    setAccountInfo(null);
+    setRecoveryKeyToSave(null);
+    setRecoverySaved(false);
+    setRecoverySetup(false);
+    setSecurity(false);
+    setAuthFlow('main');
     saving.current=false;
     setBusy(true);
     setPinStage(null);
@@ -344,6 +413,194 @@ export default function Workspace() {
     const closing=epoch.current;
     await Promise.allSettled(stagedDocuments.current.splice(0).map(id=>fetch('/api/documents?id='+id,{method:'DELETE'})));
     try {await api('logout', {});} catch {} finally {if(closing===epoch.current)setBusy(false);}
+  }
+
+  async function forgotPassword(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const f = new FormData(event.currentTarget);
+    const identity = String(f.get('identity')).trim();
+    const normalized = normalizeRecoveryKey(String(f.get('recoveryKey') || ''));
+    const newPassword = String(f.get('newPassword'));
+    if (!normalized) { setMessage('That recovery key does not look right. Check it and try again.'); return; }
+    if (newPassword !== String(f.get('confirmPassword'))) { setMessage('New passwords do not match.'); return; }
+    setBusy(true);
+    let raw: Uint8Array | null = null;
+    try {
+      const { recoverySalt } = await api('recovery-salt', { identity });
+      const recoveryDerived = await keys(normalized, recoverySalt!);
+      const begun = await api('recovery-begin', { identity, recoveryProof: recoveryDerived.proof });
+      raw = await unwrapVaultKey(
+        { iv: begun.recoveryWrappedKeyIv!, cipher: begun.recoveryWrappedKey! },
+        recoveryDerived.key,
+      );
+      const newSalt = encode(crypto.getRandomValues(new Uint8Array(16)));
+      const newDerived = await keys(newPassword, newSalt);
+      const wrapped = await wrapVaultKey(raw, newDerived.key);
+      await api('recovery-reset', {
+        identity,
+        recoveryProof: recoveryDerived.proof,
+        newSalt,
+        newProof: newDerived.proof,
+        wrappedKeyIv: wrapped.iv,
+        wrappedKey: wrapped.cipher,
+      });
+      setAuthFlow('main'); setAuthMode('login');
+      setMessage('Password reset. Sign in with your new password and your existing PIN.');
+    } catch (e) {
+      setMessage((e as Error).message);
+    } finally {
+      if (raw) raw.fill(0);
+      setBusy(false);
+    }
+  }
+  async function requestPinCode() {
+    if (!forgotPin.identity.trim()) { setMessage('Enter your email first.'); return; }
+    setBusy(true);
+    try {
+      await api('pin-reset-request', { identity: forgotPin.identity.trim() });
+      setForgotPin({ ...forgotPin, codeSent: true });
+      setMessage('If that email has a Persvault account, a 6-digit code is on its way. It expires in 15 minutes.');
+    } catch (e) {
+      setMessage((e as Error).message);
+    } finally { setBusy(false); }
+  }
+  async function forgotPinSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (forgotPin.newPin !== forgotPin.confirmPin) { setMessage('New PINs do not match.'); return; }
+    setBusy(true);
+    try {
+      const identity = forgotPin.identity.trim();
+      const { salt } = await api('salt', { identity });
+      const derived = await keys(forgotPin.password, salt);
+      const newPinSalt = encode(crypto.getRandomValues(new Uint8Array(16)));
+      const newPinProof = await pinProof(forgotPin.newPin, newPinSalt);
+      await api('pin-reset', {
+        identity,
+        code: forgotPin.code.trim(),
+        passwordProof: derived.proof,
+        newPinSalt,
+        newPinProof,
+      });
+      setForgotPin({identity:'',password:'',code:'',newPin:'',confirmPin:'',codeSent:false});
+      setAuthFlow('main'); setAuthMode('login'); setPinStage(null); pending.current = null;
+      setMessage('PIN reset. Sign in with your password and your new PIN.');
+    } catch (e) {
+      setMessage((e as Error).message);
+    } finally { setBusy(false); }
+  }
+  async function upgradeRecovery(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const password = String(new FormData(event.currentTarget).get('password'));
+    setBusy(true);
+    try {
+      const current = await keys(password, accountSalt.current);
+      const raw = await legacyRawVaultKeyBytes(password, accountSalt.current);
+      const newSalt = encode(crypto.getRandomValues(new Uint8Array(16)));
+      const newDerived = await keys(password, newSalt);
+      const recoveryKeyDisplay = generateRecoveryKey();
+      const normalized = normalizeRecoveryKey(recoveryKeyDisplay)!;
+      const recoverySalt = encode(crypto.getRandomValues(new Uint8Array(16)));
+      const recoveryDerived = await keys(normalized, recoverySalt);
+      const wrapped = await wrapVaultKey(raw, newDerived.key);
+      const recoveryWrapped = await wrapVaultKey(raw, recoveryDerived.key);
+      await api('upgrade-keys', {
+        proof: current.proof,
+        newSalt,
+        newProof: newDerived.proof,
+        wrappedKeyIv: wrapped.iv,
+        wrappedKey: wrapped.cipher,
+        recoverySalt,
+        recoveryProof: recoveryDerived.proof,
+        recoveryWrappedKeyIv: recoveryWrapped.iv,
+        recoveryWrappedKey: recoveryWrapped.cipher,
+      });
+      rawVaultKey.current = raw;
+      accountSalt.current = newSalt;
+      setAccountInfo((info) => info ? { ...info, keyVersion: 2 } : info);
+      setRecoverySetup(false);
+      setRecoverySaved(false);
+      setRecoveryKeyToSave(recoveryKeyDisplay);
+      setMessage('Recovery key created. Save it now.');
+    } catch (e) {
+      setMessage((e as Error).message);
+    } finally { setBusy(false); }
+  }
+  async function changePassword(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const f = new FormData(event.currentTarget);
+    const newPassword = String(f.get('newPassword'));
+    if (newPassword !== String(f.get('confirmPassword'))) { setMessage('New passwords do not match.'); return; }
+    if (!rawVaultKey.current) { setMessage('Lock and unlock your vault, then try again.'); return; }
+    setBusy(true);
+    try {
+      const current = await keys(String(f.get('currentPassword')), accountSalt.current);
+      const newSalt = encode(crypto.getRandomValues(new Uint8Array(16)));
+      const newDerived = await keys(newPassword, newSalt);
+      const wrapped = await wrapVaultKey(rawVaultKey.current, newDerived.key);
+      await api('change-password', {
+        currentProof: current.proof,
+        newSalt,
+        newProof: newDerived.proof,
+        wrappedKeyIv: wrapped.iv,
+        wrappedKey: wrapped.cipher,
+      });
+      accountSalt.current = newSalt;
+      event.currentTarget.reset();
+      setMessage('Password changed. Other signed-in sessions were signed out.');
+    } catch (e) {
+      setMessage((e as Error).message);
+    } finally { setBusy(false); }
+  }
+  async function changePin(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const f = new FormData(event.currentTarget);
+    const newPin = String(f.get('newPin'));
+    if (newPin !== String(f.get('confirmPin'))) { setMessage('New PINs do not match.'); return; }
+    setBusy(true);
+    try {
+      const current = await keys(String(f.get('password')), accountSalt.current);
+      const newPinSalt = encode(crypto.getRandomValues(new Uint8Array(16)));
+      const newPinProof = await pinProof(newPin, newPinSalt);
+      await api('change-pin', { proof: current.proof, newPinSalt, newPinProof });
+      event.currentTarget.reset();
+      setMessage('PIN changed. Other signed-in sessions were signed out.');
+    } catch (e) {
+      setMessage((e as Error).message);
+    } finally { setBusy(false); }
+  }
+  async function requestVerifyCode() {
+    setBusy(true);
+    try {
+      await api('verify-email-request', {});
+      setMessage('Verification code sent. It expires in 15 minutes.');
+    } catch (e) {
+      setMessage((e as Error).message);
+    } finally { setBusy(false); }
+  }
+  async function verifyEmailSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const code = String(new FormData(event.currentTarget).get('code')).trim();
+    setBusy(true);
+    try {
+      await api('verify-email', { code });
+      setAccountInfo((info) => info ? { ...info, emailVerified: true } : info);
+      setMessage('Email verified.');
+    } catch (e) {
+      setMessage((e as Error).message);
+    } finally { setBusy(false); }
+  }
+  function downloadRecoveryKey() {
+    if (!recoveryKeyToSave) return;
+    const blob = new Blob([
+      'Persvault recovery key\n\n' + recoveryKeyToSave +
+      '\n\nKeep this somewhere safe and private. With this key and your email you can reset a forgotten password. Without your password AND this key, your vault data cannot be recovered. Never share it.\n',
+    ], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'persvault-recovery-key.txt';
+    link.click();
+    URL.revokeObjectURL(url);
   }
   async function copy(value: string) {
     try {
@@ -481,11 +738,47 @@ export default function Workspace() {
               <div className="auth-heading"><span className="eyebrow">SECOND VERIFICATION STEP</span><h1>{pinStage==='setup'?'Set security PIN':'Verify security PIN'}</h1></div>
               <form className="auth-form" onSubmit={verifyPin}>
                 <label>Security PIN<input name="pin" placeholder={pinStage==='setup'?'Choose an 8-12 digit security PIN':'Enter your security PIN'} type="password" inputMode="numeric" pattern="[0-9]{8,12}" minLength={8} maxLength={12} required autoComplete="off" autoFocus disabled={busy}/></label>
-                {pinStage==='setup'&&<><label>Confirm PIN<input name="confirmPin" placeholder="Re-enter your new security PIN" type="password" inputMode="numeric" pattern="[0-9]{8,12}" minLength={8} maxLength={12} required autoComplete="off" disabled={busy}/></label><p className="auth-note">Use 8 to 12 digits, different from your password. Keep it safe: self-service PIN recovery is not available.</p></>}
+                {pinStage==='setup'&&<><label>Confirm PIN<input name="confirmPin" placeholder="Re-enter your new security PIN" type="password" inputMode="numeric" pattern="[0-9]{8,12}" minLength={8} maxLength={12} required autoComplete="off" disabled={busy}/></label><p className="auth-note">Use 8 to 12 digits, different from your password. If you forget it later, you can reset it with a code sent to your email.</p></>}
                 <button className="button primary" disabled={busy}>{busy?'Verifying...':pinStage==='setup'?'Set PIN and unlock':'Unlock vault'}</button>
                 <button type="button" className="button subtle" disabled={busy} onClick={()=>void logout()}>Back to sign in</button>
+                {pinStage==='verify' && <button type="button" className="button subtle" disabled={busy} onClick={()=>{setForgotPin({identity:pending.current?.identity||'',password:'',code:'',newPin:'',confirmPin:'',codeSent:false});setPinStage(null);pending.current=null;setAuthFlow('forgot-pin');}}>Forgot your PIN?</button>}
               </form>
-            </section> : <>
+            </section> : authFlow === 'forgot-password' ? (
+            <section className="auth-main">
+              <div className="auth-heading">
+                <span className="eyebrow">ACCOUNT RECOVERY</span>
+                <h1>Forgot your password?</h1>
+                <p>Enter your email and the recovery key you saved when you created your account, then choose a new password. Your records stay exactly as they are.</p>
+              </div>
+              <form onSubmit={forgotPassword} className="auth-form">
+                <label>Email<input required name="identity" type="email" placeholder="you@example.com" autoComplete="username" maxLength={254}/></label>
+                <label>Recovery key<input required name="recoveryKey" placeholder="PV-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" autoComplete="off" maxLength={80}/></label>
+                <label>New password<input required name="newPassword" type="password" placeholder="At least 12 characters" minLength={12} maxLength={256} autoComplete="new-password"/></label>
+                <label>Confirm new password<input required name="confirmPassword" type="password" placeholder="Re-enter your new password" minLength={12} maxLength={256} autoComplete="new-password"/></label>
+                <p className="auth-note">Without your password and without your recovery key, your encrypted records cannot be recovered by anyone, including us.</p>
+                <button className="button primary auth-submit" disabled={busy}>{busy ? 'Please wait...' : 'Reset password'}<ChevronRight size={18}/></button>
+                <button type="button" className="button subtle" disabled={busy} onClick={()=>setAuthFlow('main')}>Back to sign in</button>
+              </form>
+            </section>
+            ) : authFlow === 'forgot-pin' ? (
+            <section className="auth-main">
+              <div className="auth-heading">
+                <span className="eyebrow">ACCOUNT RECOVERY</span>
+                <h1>Forgot your PIN?</h1>
+                <p>Enter your email and password, request a 6-digit code, then choose a new PIN.</p>
+              </div>
+              <form onSubmit={forgotPinSubmit} className="auth-form">
+                <label>Email<input required type="email" placeholder="you@example.com" autoComplete="username" maxLength={254} value={forgotPin.identity} onChange={e=>setForgotPin({...forgotPin,identity:e.target.value})}/></label>
+                <label>Password<input required type="password" placeholder="Your vault password" minLength={12} maxLength={256} autoComplete="current-password" value={forgotPin.password} onChange={e=>setForgotPin({...forgotPin,password:e.target.value})}/></label>
+                <button type="button" className="button subtle" disabled={busy} onClick={()=>void requestPinCode()}>{forgotPin.codeSent ? 'Send a new code' : 'Email me a code'}</button>
+                <label>6-digit code<input required inputMode="numeric" pattern="[0-9]{6}" minLength={6} maxLength={6} placeholder="123456" autoComplete="one-time-code" value={forgotPin.code} onChange={e=>setForgotPin({...forgotPin,code:e.target.value})}/></label>
+                <label>New PIN<input required type="password" inputMode="numeric" pattern="[0-9]{8,12}" minLength={8} maxLength={12} placeholder="Choose an 8-12 digit PIN" autoComplete="off" value={forgotPin.newPin} onChange={e=>setForgotPin({...forgotPin,newPin:e.target.value})}/></label>
+                <label>Confirm new PIN<input required type="password" inputMode="numeric" pattern="[0-9]{8,12}" minLength={8} maxLength={12} placeholder="Re-enter your new PIN" autoComplete="off" value={forgotPin.confirmPin} onChange={e=>setForgotPin({...forgotPin,confirmPin:e.target.value})}/></label>
+                <button className="button primary auth-submit" disabled={busy}>{busy ? 'Please wait...' : 'Reset PIN'}<ChevronRight size={18}/></button>
+                <button type="button" className="button subtle" disabled={busy} onClick={()=>setAuthFlow('main')}>Back to sign in</button>
+              </form>
+            </section>
+            ) : <>
             <section className="auth-main">
               <div className="auth-heading">
                 <span className="eyebrow">YOUR ACCOUNT WORKSPACE</span>
@@ -563,8 +856,9 @@ export default function Workspace() {
                 </label>
                 {authMode === 'register' && (
                   <p className="auth-note">
-                    Use at least 12 characters. Keep your password safe: it
-                    unlocks your encrypted records and cannot be recovered.
+                    Use at least 12 characters. After sign-up you will get a
+                    recovery key — save it somewhere safe. If you forget your
+                    password, that key is the only way back into your records.
                   </p>
                 )}
                 <button className="button primary auth-submit" disabled={busy}>
@@ -576,6 +870,12 @@ export default function Workspace() {
                   <ChevronRight size={18} />
                 </button>
               </form>
+              {authMode === 'login' && (
+                <p className="auth-links">
+                  <button type="button" disabled={busy} onClick={()=>setAuthFlow('forgot-password')}>Forgot password?</button>
+                  <button type="button" disabled={busy} onClick={()=>setAuthFlow('forgot-pin')}>Forgot PIN?</button>
+                </p>
+              )}
               <p className="auth-switch">
                 {authMode === 'login'
                   ? 'New to Persvault?'
@@ -734,6 +1034,20 @@ export default function Workspace() {
                   <span className="profile-name">{vault.profile.name}</span>
                 </button>
               </header>
+              {accountInfo?.keyVersion === 1 && (
+                <div className="security-banner" role="status">
+                  <ShieldCheck size={18}/>
+                  <span><strong>Set up your recovery key.</strong> Right now, a forgotten password would lock you out of your records for good.</span>
+                  <button className="button primary" onClick={()=>setRecoverySetup(true)}>Set up recovery</button>
+                </div>
+              )}
+              {accountInfo?.keyVersion === 2 && accountInfo.emailConfigured && !accountInfo.emailVerified && (
+                <div className="security-banner" role="status">
+                  <Mail size={18}/>
+                  <span><strong>Verify your email.</strong> It lets you reset a forgotten PIN with an emailed code.</span>
+                  <button className="button primary" onClick={()=>setSecurity(true)}>Verify email</button>
+                </div>
+              )}
               <section className="category-heading">
                 <div>
                   <p className="eyebrow">ACCOUNT DIRECTORY</p>
@@ -1639,6 +1953,18 @@ export default function Workspace() {
               disabled={busy}
               onClick={() => {
                 setProfile(false);
+                if (accountInfo?.keyVersion === 1) setRecoverySetup(true);
+                else setSecurity(true);
+              }}
+            >
+              <ShieldCheck size={16} />
+              {accountInfo?.keyVersion === 1 ? 'Set up recovery key' : 'Password, PIN & email security'}
+            </button>
+            <button
+              className="button subtle"
+              disabled={busy}
+              onClick={() => {
+                setProfile(false);
                 logout();
               }}
             >
@@ -1676,6 +2002,69 @@ export default function Workspace() {
             </button>
           </AlertDialogContent>
         </AlertDialog>
+
+        <Dialog open={!!recoveryKeyToSave} onOpenChange={(open)=>{if(!open && recoverySaved){setRecoveryKeyToSave(null);setRecoverySaved(false);}}}>
+          <DialogContent>
+            <DialogTitle>Save your recovery key</DialogTitle>
+            <DialogDescription>
+              This is the only way to reset a forgotten password without losing your records. It is shown once. Anyone who has it, plus your email, can reset your password — never share it.
+            </DialogDescription>
+            <p className="recovery-key-display">{recoveryKeyToSave}</p>
+            <button type="button" className="button subtle" onClick={()=>recoveryKeyToSave && void copy(recoveryKeyToSave)}><Copy size={16}/> Copy recovery key</button>
+            <button type="button" className="button subtle" onClick={downloadRecoveryKey}><Download size={16}/> Download as text file</button>
+            <label className="recovery-confirm">
+              <Checkbox checked={recoverySaved} onCheckedChange={(checked)=>setRecoverySaved(checked===true)}/>
+              I have saved my recovery key somewhere safe
+            </label>
+            <button type="button" className="button primary" disabled={!recoverySaved} onClick={()=>{setRecoveryKeyToSave(null);setRecoverySaved(false);setMessage('Recovery key saved. Keep it private.');}}>
+              Continue to my vault
+            </button>
+          </DialogContent>
+        </Dialog>
+        <Dialog open={recoverySetup && !!vault} onOpenChange={setRecoverySetup}>
+          <DialogContent>
+            <DialogTitle>Set up your recovery key</DialogTitle>
+            <DialogDescription>
+              Your account was created before recovery keys existed, so a forgotten password would lock you out of your records for good. Confirm your password and we will create a recovery key for you. Your records and PIN do not change.
+            </DialogDescription>
+            <form onSubmit={upgradeRecovery} className="auth-form">
+              <label>Your current password<input required name="password" type="password" placeholder="Enter your vault password" minLength={12} maxLength={256} autoComplete="current-password"/></label>
+              <button className="button primary" disabled={busy}>{busy ? 'Please wait...' : 'Create my recovery key'}</button>
+              <button type="button" className="button subtle" disabled={busy} onClick={()=>setRecoverySetup(false)}>Remind me later</button>
+            </form>
+          </DialogContent>
+        </Dialog>
+        <Dialog open={security} onOpenChange={setSecurity}>
+          <DialogContent className="security-dialog">
+            <DialogTitle>Password, PIN &amp; email security</DialogTitle>
+            <DialogDescription>Changes sign out your other sessions. Your records stay encrypted with the same vault key.</DialogDescription>
+            <form onSubmit={changePassword} className="auth-form security-form">
+              <h3>Change password</h3>
+              <label>Current password<input required name="currentPassword" type="password" minLength={12} maxLength={256} autoComplete="current-password"/></label>
+              <label>New password<input required name="newPassword" type="password" minLength={12} maxLength={256} autoComplete="new-password"/></label>
+              <label>Confirm new password<input required name="confirmPassword" type="password" minLength={12} maxLength={256} autoComplete="new-password"/></label>
+              <button className="button primary" disabled={busy}>Change password</button>
+            </form>
+            <form onSubmit={changePin} className="auth-form security-form">
+              <h3>Change PIN</h3>
+              <label>Your password<input required name="password" type="password" minLength={12} maxLength={256} autoComplete="current-password"/></label>
+              <label>New PIN<input required name="newPin" type="password" inputMode="numeric" pattern="[0-9]{8,12}" minLength={8} maxLength={12} autoComplete="off"/></label>
+              <label>Confirm new PIN<input required name="confirmPin" type="password" inputMode="numeric" pattern="[0-9]{8,12}" minLength={8} maxLength={12} autoComplete="off"/></label>
+              <button className="button primary" disabled={busy}>Change PIN</button>
+            </form>
+            {accountInfo?.emailConfigured && !accountInfo.emailVerified && (
+              <form onSubmit={verifyEmailSubmit} className="auth-form security-form">
+                <h3>Verify your email</h3>
+                <p className="auth-note">A verified email lets you reset a forgotten PIN with an emailed code.</p>
+                <button type="button" className="button subtle" disabled={busy} onClick={()=>void requestVerifyCode()}>Email me a code</button>
+                <label>6-digit code<input required name="code" inputMode="numeric" pattern="[0-9]{6}" minLength={6} maxLength={6} autoComplete="one-time-code"/></label>
+                <button className="button primary" disabled={busy}>Verify email</button>
+              </form>
+            )}
+            {accountInfo?.emailVerified && <p className="auth-note">Your email is verified, so PIN reset by email code is available if you ever forget your PIN.</p>}
+            {accountInfo && !accountInfo.emailConfigured && <p className="auth-note">Email codes are not configured by the vault owner yet, so PIN reset by email is unavailable for now. Your recovery key still protects you if you forget your password.</p>}
+          </DialogContent>
+        </Dialog>
         {message && (
           <div className="toast" role="status">
             {message}

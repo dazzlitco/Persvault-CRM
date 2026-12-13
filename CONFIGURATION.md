@@ -53,7 +53,19 @@ Generate configuration again after changing settings. Inspect the generated D1 I
 
 - `npx wrangler login` authorizes deployment with your Cloudflare account. This is separate from users' Persvault logins.
 - CLI/CI authentication may use CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID. Store tokens in your local secret manager or CI secret store, never in these packages or settings JSON. Use narrowly scoped permissions for the required Worker, D1, R2 and domain operations.
-- The current CRM does not require Resend, Twilio, SMTP, OAuth or an OpenAI API key. There is no email/SMS sender integration or account recovery to configure.
+- Account recovery (0.3.0): forgot password uses the user's recovery key and
+  needs no email service. Forgot PIN and email verification send 6-digit
+  codes through Resend and require two Worker values, neither of which is
+  ever committed to the repo:
+  - `RESEND_API_KEY` — a Worker **secret**:
+    `npx wrangler secret put RESEND_API_KEY --config dist/server/wrangler.selfhost.json`
+  - `MAIL_FROM` — a Worker **variable**, e.g.
+    `Persvault <vault@yourdomain.com>`, set in the Cloudflare dashboard
+    (Worker → Settings → Variables) or the generated Wrangler config.
+  The sending domain must be verified in Resend (SPF/DKIM DNS records) or
+  codes will not deliver. Until both values exist, PIN reset and email
+  verification return a clear "not configured yet" message and everything
+  else works as before. No Twilio/SMS, OAuth or OpenAI key is required.
 - The source build helper sets FOLIO_SELF_HOST=1 to omit the Sites integration. Preserve the legacy variable name. The prebuilt web package already has that mode applied.
 - FOLIO_SETTINGS_FILE is an optional SOURCE helper override for the settings-file path. The WEB helper accepts `--settings /absolute/path/to/settings.json`.
 - `.openai/hosting.json` in SOURCE identifies the original Sites project and logical bindings. It is not a Cloudflare API credential. Do not change its project ID to deploy independently; use hosting:prepare instead.
@@ -62,7 +74,7 @@ Generate configuration again after changing settings. Inspect the generated D1 I
 
 The independently hosted app does NOT inherit GPT Sites' owner-only access gate. Anyone who can reach it can attempt registration. Protect the application hostname with an access allowlist before storing real credentials, and ensure alternative workers.dev/preview URLs cannot bypass that restriction. Do not make the R2 bucket public, attach a public R2 domain, or enable r2.dev access. No direct browser-to-R2 CORS setup is required: encrypted uploads go through the authenticated Worker.
 
-A D1 backup alone cannot restore image files. Keep the D1 account IDs and matching R2 object keys together. Deleting/recreating accounts changes IDs and breaks that association. Password/PIN reset by manual database editing is NOT a supported recovery procedure.
+A D1 backup alone cannot restore image files. Keep the D1 account IDs and matching R2 object keys together. Deleting/recreating accounts changes IDs and breaks that association. Password/PIN reset by manual database editing is NOT a supported recovery procedure — use the recovery key (password) or emailed code (PIN) flows added in 0.3.0.
 
 ## Limits currently implemented
 
@@ -72,5 +84,5 @@ A D1 backup alone cannot restore image files. Keep the D1 account IDs and matchi
 - No total per-user R2 quota. The interface's image-count/type checks are not server-enforced content validation of the encrypted files.
 - Client idle lock: two minutes. Server session maximum: eight hours. Failed/offline logout cannot guarantee immediate server revocation.
 - Password: interface minimum 12 characters; PIN: interface requires 8-12 digits. Server receives derived proofs, not plaintext secrets.
-- No recovery, admin approval, verified email/phone ownership, audit dashboard, biometric or SMS MFA.
+- Recovery (0.3.0): recovery key resets a forgotten password; emailed code + password resets a forgotten PIN. No admin approval, audit dashboard, biometric or SMS MFA. Email ownership is verified by code once Resend is configured; phone ownership is not verified.
 

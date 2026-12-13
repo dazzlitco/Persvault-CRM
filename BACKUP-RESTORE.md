@@ -15,3 +15,8 @@ Limits: 32 MB serialized content; 64 MB input file; existing per-image and encry
 Before uploads, malformed payloads and excessive destination vault size are rejected. A failed upload triggers best-effort cleanup of newly assigned keys. An uncertain save response never triggers deletion of potentially referenced images. Reopen the vault and check before retrying; unresolved uploads may require operator review. No existing document is deliberately deleted by additive restore.
 
 Operational disaster recovery still requires matching D1 and R2 backups. Do not reset database password/PIN verifier columns to recover encrypted data. No schema migration is introduced by this release.
+
+Account recovery is separate from backups (0.3.0): a forgotten password is
+reset with the account recovery key, and a forgotten PIN with an emailed
+code plus the password. A backup passphrase still only unlocks that backup
+file, and a recovery key does not decrypt a `.persvault` backup.

@@ -15,6 +15,13 @@
       "when": 1789806398573,
       "tag": "0001_blushing_lady_bullseye",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797139761206,
+      "tag": "0002_recovery_keys",
+      "breakpoints": true
     }
   ]
 }

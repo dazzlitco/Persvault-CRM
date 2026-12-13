@@ -1,4 +1,4 @@
-import { sqliteTable, text, integer } from 'drizzle-orm/sqlite-core';
+import { sqliteTable, text, integer, index } from 'drizzle-orm/sqlite-core';
 export const users = sqliteTable('users', {
   id: text('id').primaryKey(),
   email: text('email').notNull().unique(),
@@ -10,6 +10,16 @@ export const users = sqliteTable('users', {
   iv: text('iv').notNull(),
   cipher: text('cipher').notNull(),
   revision: integer('revision').notNull().default(0),
+  // key_version 1: legacy, vault key derived directly from the password.
+  // key_version 2: random vault key wrapped by password KEK + recovery KEK.
+  keyVersion: integer('key_version').notNull().default(1),
+  wrappedKeyIv: text('wrapped_key_iv'),
+  wrappedKey: text('wrapped_key'),
+  recoverySalt: text('recovery_salt'),
+  recoveryVerifier: text('recovery_verifier'),
+  recoveryWrappedKeyIv: text('recovery_wrapped_key_iv'),
+  recoveryWrappedKey: text('recovery_wrapped_key'),
+  emailVerifiedAt: integer('email_verified_at'),
 });
 export const sessions = sqliteTable('sessions', {
   token: text('token').primaryKey(),
@@ -24,3 +34,19 @@ export const attempts = sqliteTable('attempts', {
   count: integer('count').notNull(),
   expires: integer('expires').notNull(),
 });
+export const resetCodes = sqliteTable(
+  'reset_codes',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id),
+    purpose: text('purpose').notNull(),
+    codeHash: text('code_hash').notNull(),
+    expires: integer('expires').notNull(),
+    attempts: integer('attempts').notNull().default(0),
+    usedAt: integer('used_at'),
+    createdAt: integer('created_at').notNull(),
+  },
+  (table) => [index('reset_codes_user_purpose_idx').on(table.userId, table.purpose)],
+);
